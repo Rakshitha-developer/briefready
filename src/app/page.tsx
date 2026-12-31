@@ -167,6 +167,9 @@ export default function HomePage() {
           text: trimmed,
           rawText: trimmed,
           rawRequest: trimmed,
+          request: trimmed,
+          clientRequest: trimmed,
+          requestText: trimmed,
         }),
       });
       const data = await res.json();
