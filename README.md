@@ -5,6 +5,8 @@
 - **Live App (Vercel):** https://briefready-five-sigma.vercel.app/
 - **GitHub Repository:** https://github.com/Rakshitha-developer/briefready
 - **Round 1 Plan Deck:** https://drive.google.com/file/d/19xwLvRMRdqYhNsgU_vK4cMbqH7oCLFiI/view?usp=drivesdk
+- **Round 2 Plan Deck:**
+- https://drive.google.com/file/d/1j-XlKp2ha0TRmFCH4mJm01G8oe1DVQie/view?usp=drive_link
 - **Built Solo By:** Rakshitha Reegan (B.Tech IT, Easwari Engineering College, Chennai) — *BuildWithBold Hackathon (BuildX / We Code Coders), Final Round 2*
 
 ## The Problem
