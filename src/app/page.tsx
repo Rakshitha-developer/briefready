@@ -55,6 +55,27 @@ function dedupeVagueFlags(flags: VagueTermFlag[]): VagueTermFlag[] {
   return kept;
 }
 
+function syncBriefFields(items: ExtractedItem[], existing: BriefField[]): BriefField[] {
+  const seen = new Set(existing.map((f) => f.label.trim().toLowerCase()));
+  const merged = [...existing];
+  for (const item of items) {
+    const label = (item.label || item.category || "Scope Detail").replace(/_/g, " ").trim();
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    if (item.status === "confirmed" || item.status === "missing") {
+      seen.add(key);
+      merged.push({
+        id: "sync-" + item.id,
+        label,
+        value: item.status === "missing" ? "To be confirmed" : item.value,
+        status: item.status === "confirmed" ? "confirmed" : "tbc",
+        quote: item.quote,
+      });
+    }
+  }
+  return merged;
+}
+
 function buildHighlightedSegments(
   rawText: string,
   items: ExtractedItem[],
@@ -87,7 +108,7 @@ function buildHighlightedSegments(
   }
 
   for (const flag of vagueFlags) {
-    const q = (flag.quote || flag.term || "").trim();
+    const q = (flag.term || flag.quote || "").trim();
     if (q.length < 2) continue;
     const idx = lower.indexOf(q.toLowerCase());
     if (idx !== -1) {
@@ -211,9 +232,20 @@ export default function HomePage() {
         throw new Error(data.error || "Could not analyze this request. Please try again.");
       }
       const rawParsed = data as AnalysisResult;
+      const cleanItems = (rawParsed.items || []).map((it) => ({
+        ...it,
+        label: (it.label || "").trim() || (it.category || "Scope Detail").replace(/_/g, " "),
+      }));
+      const cleanVague = dedupeVagueFlags(rawParsed.vagueFlags || []);
+      const syncedBrief = syncBriefFields(cleanItems, rawParsed.briefFields || []);
       const parsed: AnalysisResult = {
         ...rawParsed,
-        vagueFlags: dedupeVagueFlags(rawParsed.vagueFlags || []),
+        items: cleanItems,
+        vagueFlags: cleanVague,
+        briefFields: syncedBrief,
+        confirmedCount: cleanItems.filter((i) => i.status === "confirmed").length,
+        unclearCount: cleanItems.filter((i) => i.status === "unclear").length,
+        missingCount: cleanItems.filter((i) => i.status === "missing").length,
       };
       setResult(parsed);
       setBriefFields(parsed.briefFields || []);
