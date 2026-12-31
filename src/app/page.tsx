@@ -1,10 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Clock,
+  ExternalLink,
   Copy,
   Download,
   FileText,
@@ -31,6 +33,9 @@ import type {
 type ActiveTab = "audit" | "brief" | "reply";
 type ReplyChannel = "whatsapp" | "email";
 type AuditFilter = "all" | ItemStatus;
+interface RecentReview { id: string; snippet: string; rawText: string; readinessScore: number; result: AnalysisResult; }
+const STORAGE_KEY = "briefready_recent_reviews_v1";
+const GITHUB_URL = "https://" + "github.com/Rakshitha-developer/briefready";
 
 interface HighlightSegment {
   text: string;
@@ -134,6 +139,23 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [recentReviews, setRecentReviews] = useState<RecentReview[]>([]);
+  useEffect(() => {
+    try { const raw = window.localStorage.getItem(STORAGE_KEY); if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) setRecentReviews(arr.slice(0, 5)); } } catch {}
+  }, []);
+  function saveToHistory(text: string, parsed: AnalysisResult) {
+    const clean = text.replace(/\s+/g, " ").trim();
+    const entry: RecentReview = { id: "rev-" + Date.now(), snippet: clean.slice(0, 48) + (clean.length > 48 ? "..." : ""), rawText: text, readinessScore: parsed.readinessScore, result: parsed };
+    setRecentReviews((prev) => {
+      const next = [entry, ...prev.filter((r) => r.rawText.trim() !== text.trim())].slice(0, 5);
+      try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }
+  function handleRestoreRecent(entry: RecentReview) {
+    setRawText(entry.rawText); setResult(entry.result); setBriefFields(entry.result.briefFields || []); setDeliverables(entry.result.deliverables || []); setSelectedQuestionIds((entry.result.questions || []).map((q) => q.id)); setActiveQuote(null); setAuditFilter("all"); setActiveTab("audit"); setError(null);
+  }
+  function handleClearHistory() { setRecentReviews([]); try { window.localStorage.removeItem(STORAGE_KEY); } catch {} }
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("audit");
   const [auditFilter, setAuditFilter] = useState<AuditFilter>("all");
@@ -182,6 +204,7 @@ export default function HomePage() {
       setDeliverables(parsed.deliverables || []);
       setSelectedQuestionIds((parsed.questions || []).map((q) => q.id));
       setActiveTab("audit");
+      saveToHistory(trimmed, parsed);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Something went wrong while reviewing the request."
@@ -388,7 +411,7 @@ export default function HomePage() {
   }, [result]);
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
       {/* Top Brand Header */}
       <header className="bg-gradient-to-r from-teal-950 via-teal-900 to-emerald-950 text-white shadow-sm">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
@@ -404,7 +427,13 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <nav className="hidden items-center gap-5 text-teal-100/80 md:flex">
+              <a href="#workspace" className="transition hover:text-white">Workspace</a>
+              <a href="#how-it-protects" className="transition hover:text-white">How It Protects You</a>
+              <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 transition hover:text-white">GitHub <ExternalLink className="h-3 w-3" /></a>
+            </nav>
+            <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 font-medium text-teal-50 ring-1 ring-white/15">
               <Lock className="h-3.5 w-3.5 text-emerald-300" />
               Private (zero server storage)
@@ -415,11 +444,12 @@ export default function HomePage() {
                 {result.quoteStats.verifiedQuotes}/{result.quoteStats.totalQuotes} quotes matched word-for-word
               </span>
             )}
+            </div>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main id="workspace" className="mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-6">
         {/* Simple 3-Step Guide */}
         <section className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div className="flex items-start gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
@@ -485,6 +515,22 @@ export default function HomePage() {
           </div>
         </section>
 
+        {recentReviews.length > 0 && (
+          <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-xs">
+            <div className="mb-2 flex items-center justify-between">
+              <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600"><Clock className="h-3.5 w-3.5 text-teal-700" /> Recent reviews (saved only in your browser)</p>
+              <button type="button" onClick={handleClearHistory} className="text-xs text-slate-400 transition hover:text-rose-600">Clear history</button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {recentReviews.map((entry) => (
+                <button key={entry.id} type="button" onClick={() => handleRestoreRecent(entry)} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-1.5 text-xs text-slate-700 transition hover:border-teal-400 hover:bg-teal-50/40">
+                  <span className="max-w-[220px] truncate">{entry.snippet}</span>
+                  <span className="rounded-md bg-white px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 ring-1 ring-slate-200">{entry.readinessScore}%</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
         {/* Split-Screen Workspace */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left Column: Input + Highlighted Source */}
@@ -1136,7 +1182,36 @@ export default function HomePage() {
             )}
           </div>
         </div>
+        <section id="how-it-protects" className="border-t border-slate-200 pt-10 pb-4">
+          <div className="mb-5">
+            <h2 className="text-base font-semibold text-slate-900">Why BriefReady Never Guesses</h2>
+            <p className="mt-1 text-sm text-slate-500">Built for freelancers and small teams who need honest scope clarity before sending a quote.</p>
+          </div>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-5">
+              <CheckCircle2 className="mb-3 h-5 w-5 text-emerald-600" />
+              <h3 className="text-sm font-semibold text-slate-900">Word-for-Word Quote Check</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">Every confirmed fact is verified on the server against the client&apos;s exact words. Anything unstated stays marked <strong className="font-semibold text-slate-800">To be confirmed</strong>.</p>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-5">
+              <ShieldCheck className="mb-3 h-5 w-5 text-teal-700" />
+              <h3 className="text-sm font-semibold text-slate-900">3-Tier Zero-Crash Reliability</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">Runs on Adaption AI with an automatic fallback to Gemini and a built-in deterministic local rule engine—so reviews keep working even if an external API is unavailable.</p>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-5">
+              <Lock className="mb-3 h-5 w-5 text-slate-700" />
+              <h3 className="text-sm font-semibold text-slate-900">Private by Default</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">Client messages are processed with <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">store: false</code> and zero database storage. Recent reviews stay only in your own browser.</p>
+            </div>
+          </div>
+        </section>
       </main>
+      <footer className="mt-8 border-t border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-5 text-xs text-slate-500 sm:px-6">
+          <p><strong className="font-semibold text-slate-700">BriefReady</strong> · Built solo by Rakshitha Reegan for BuildWithBold Hackathon</p>
+          <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-medium text-teal-800 hover:underline">View source &amp; AI disclosure on GitHub <ExternalLink className="h-3.5 w-3.5" /></a>
+        </div>
+      </footer>
     </div>
   );
 }
