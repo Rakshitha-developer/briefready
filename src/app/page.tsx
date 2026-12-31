@@ -43,6 +43,18 @@ interface HighlightSegment {
   isActive: boolean;
 }
 
+function dedupeVagueFlags(flags: VagueTermFlag[]): VagueTermFlag[] {
+  const sorted = [...flags].sort((a, b) => b.term.length - a.term.length);
+  const kept: VagueTermFlag[] = [];
+  for (const f of sorted) {
+    const t = f.term.trim().toLowerCase();
+    if (!t) continue;
+    if (kept.some((k) => k.term.trim().toLowerCase().includes(t))) continue;
+    kept.push(f);
+  }
+  return kept;
+}
+
 function buildHighlightedSegments(
   rawText: string,
   items: ExtractedItem[],
@@ -198,7 +210,11 @@ export default function HomePage() {
       if (!res.ok) {
         throw new Error(data.error || "Could not analyze this request. Please try again.");
       }
-      const parsed = data as AnalysisResult;
+      const rawParsed = data as AnalysisResult;
+      const parsed: AnalysisResult = {
+        ...rawParsed,
+        vagueFlags: dedupeVagueFlags(rawParsed.vagueFlags || []),
+      };
       setResult(parsed);
       setBriefFields(parsed.briefFields || []);
       setDeliverables(parsed.deliverables || []);
@@ -587,7 +603,7 @@ export default function HomePage() {
             </section>
 
             {/* Highlighted Client Message Card */}
-            {result && (
+            {result && !loading && (
               <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-slate-900">
