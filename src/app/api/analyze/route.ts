@@ -110,9 +110,9 @@ async function callAdaptionAI(rawText: string): Promise<RawAIPayload | null> {
   if (!apiKey || apiKey === "your_adaption_api_key_here") return null;
 
   const baseUrl = (
-    process.env.ADAPTION_API_BASE_URL || "[https://api.prod.adaptionlabs.ai](https://api.prod.adaptionlabs.ai)"
+    process.env.ADAPTION_API_BASE_URL || "https://api.prod.adaptionlabs.ai"
   ).replace(/\/$/, "");
-  const model = process.env.ADAPTION_MODEL || "qwen3.5-397b";
+  const model = process.env.ADAPTION_MODEL || "gemma-4-26b-a4b-it";
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25000);
@@ -163,7 +163,7 @@ async function callGeminiAI(rawText: string): Promise<RawAIPayload | null> {
 
   try {
     const res = await fetch(
-      `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){encodeURIComponent(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
         apiKey
       )}`,
       {
