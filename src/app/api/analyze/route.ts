@@ -110,7 +110,7 @@ async function callAdaptionAI(rawText: string): Promise<RawAIPayload | null> {
   if (!apiKey || apiKey === "your_adaption_api_key_here") return null;
 
   const baseUrl = (
-    process.env.ADAPTION_API_BASE_URL || "[https://api.adaptionlabs.ai](https://api.adaptionlabs.ai)"
+    process.env.ADAPTION_API_BASE_URL || "[https://api.prod.adaptionlabs.ai](https://api.prod.adaptionlabs.ai)"
   ).replace(/\/$/, "");
   const model = process.env.ADAPTION_MODEL || "qwen3.5-397b";
 

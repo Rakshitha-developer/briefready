@@ -392,7 +392,7 @@ export function runLocalRuleAnalysis(rawText: string, note?: string): AnalysisRe
 
   // 4. Content & Assets Ownership
   const contentMatch = matchFirst(
-    /([^.\n]{0,40}\b(we(?:'ll| will) provide|i(?:'ll| will) send|already have|client provides?|you write)\b[^.\n]{0,50}\b(copy|text|photos|images|logo|brand|assets|content)\b[^.\n]{0,30})/i
+    /([^.\n]{0,40}\b(we(?:'ll| will) provide|i(?:'ll| will) send|already have|client provides?|you write)\b[^.\n]{0,50}\b(copy|text|photos|images|logo|brand|assets|content)\b[^.\n]{0,45}[^.,;!\s]*)/i
   );
   if (contentMatch) {
     items.push({
