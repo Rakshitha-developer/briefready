@@ -1,302 +1,480 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  ClipboardCheck,
   Copy,
-  Edit3,
+  Download,
   FileText,
-  Flag,
   HelpCircle,
-  Loader2,
+  Lock,
+  Mail,
   MessageSquare,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { SAMPLE_REQUESTS } from "../lib/samples";
-import {
+import { SAMPLE_REQUESTS } from "@/lib/samples";
+import type {
   AnalysisResult,
   BriefField,
   DeliverableItem,
-} from "../lib/types";
+  ExtractedItem,
+  ItemStatus,
+  VagueTermFlag,
+} from "@/lib/types";
 
-type ActiveTab = "audit" | "brief" | "questions";
-type ReplyTone = "whatsapp" | "email";
+type ActiveTab = "audit" | "brief" | "reply";
+type ReplyChannel = "whatsapp" | "email";
+type AuditFilter = "all" | ItemStatus;
 
-interface HighlightSpan {
-  start: number;
-  end: number;
-  type: "confirmed" | "unclear";
+interface HighlightSegment {
   text: string;
+  kind: "plain" | "confirmed" | "unclear";
+  isActive: boolean;
 }
 
 function buildHighlightedSegments(
   rawText: string,
-  result: AnalysisResult | null,
+  items: ExtractedItem[],
+  vagueFlags: VagueTermFlag[],
   activeQuote: string | null
-) {
-  if (!result) return [{ text: rawText, type: "plain" as const, active: false }];
+): HighlightSegment[] {
+  if (!rawText) return [];
 
-  const spans: HighlightSpan[] = [];
   const lower = rawText.toLowerCase();
-
-  const pushQuote = (quote: string | undefined, type: "confirmed" | "unclear") => {
-    if (!quote || quote.trim().length < 2) return;
-    const idx = lower.indexOf(quote.toLowerCase());
-    if (idx === -1) return;
-    spans.push({ start: idx, end: idx + quote.length, type, text: rawText.slice(idx, idx + quote.length) });
-  };
-
-  result.items.forEach((item) => {
-    if (item.status === "confirmed") pushQuote(item.quote, "confirmed");
-    if (item.status === "unclear") pushQuote(item.quote, "unclear");
-  });
-  result.vagueFlags.forEach((vf) => pushQuote(vf.term, "unclear"));
-
-  // Sort by start, prefer shorter/more specific highlights if overlapping
-  spans.sort((a, b) => a.start - b.start || a.end - b.end);
-
-  const nonOverlapping: HighlightSpan[] = [];
-  let cursor = 0;
-  for (const sp of spans) {
-    if (sp.start >= cursor) {
-      nonOverlapping.push(sp);
-      cursor = sp.end;
-    }
-  }
-
-  const segments: Array<{
-    text: string;
-    type: "plain" | "confirmed" | "unclear";
-    active: boolean;
+  const candidates: Array<{
+    start: number;
+    end: number;
+    kind: "confirmed" | "unclear";
+    quote: string;
   }> = [];
 
-  let pos = 0;
-  for (const sp of nonOverlapping) {
-    if (sp.start > pos) {
-      segments.push({ text: rawText.slice(pos, sp.start), type: "plain", active: false });
+  for (const item of items) {
+    if (!item.quote || item.status === "missing") continue;
+    const q = item.quote.trim();
+    if (q.length < 2) continue;
+    const idx = lower.indexOf(q.toLowerCase());
+    if (idx !== -1) {
+      candidates.push({
+        start: idx,
+        end: idx + q.length,
+        kind: item.status === "confirmed" ? "confirmed" : "unclear",
+        quote: q,
+      });
     }
-    const isActive =
-      Boolean(activeQuote) &&
-      (sp.text.toLowerCase().includes(activeQuote!.toLowerCase()) ||
-        activeQuote!.toLowerCase().includes(sp.text.toLowerCase()));
-    segments.push({ text: sp.text, type: sp.type, active: isActive });
-    pos = sp.end;
   }
+
+  for (const flag of vagueFlags) {
+    const q = (flag.quote || flag.term || "").trim();
+    if (q.length < 2) continue;
+    const idx = lower.indexOf(q.toLowerCase());
+    if (idx !== -1) {
+      candidates.push({
+        start: idx,
+        end: idx + q.length,
+        kind: "unclear",
+        quote: q,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged: typeof candidates = [];
+  let cursor = 0;
+  for (const c of candidates) {
+    if (c.start < cursor) continue;
+    merged.push(c);
+    cursor = c.end;
+  }
+
+  const segments: HighlightSegment[] = [];
+  let pos = 0;
+  const activeLower = activeQuote?.trim().toLowerCase() || "";
+
+  for (const span of merged) {
+    if (span.start > pos) {
+      segments.push({
+        text: rawText.slice(pos, span.start),
+        kind: "plain",
+        isActive: false,
+      });
+    }
+    const slice = rawText.slice(span.start, span.end);
+    segments.push({
+      text: slice,
+      kind: span.kind,
+      isActive: Boolean(
+        activeLower &&
+          (slice.toLowerCase().includes(activeLower) ||
+            activeLower.includes(slice.toLowerCase()))
+      ),
+    });
+    pos = span.end;
+  }
+
   if (pos < rawText.length) {
-    segments.push({ text: rawText.slice(pos), type: "plain", active: false });
+    segments.push({
+      text: rawText.slice(pos),
+      kind: "plain",
+      isActive: false,
+    });
   }
+
   return segments;
 }
 
-export default function BriefReadyPage() {
-  const [requestText, setRequestText] = useState("");
-  const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [briefFields, setBriefFields] = useState<BriefField[]>([]);
-  const [deliverables, setDeliverables] = useState<DeliverableItem[]>([]);
-  const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
-  const [activeTab, setActiveTab] = useState<ActiveTab>("audit");
-  const [replyTone, setReplyTone] = useState<ReplyTone>("whatsapp");
-  const [activeQuote, setActiveQuote] = useState<string | null>(null);
+export default function HomePage() {
+  const [rawText, setRawText] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<AnalysisResult | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>("audit");
+  const [auditFilter, setAuditFilter] = useState<AuditFilter>("all");
+  const [activeQuote, setActiveQuote] = useState<string | null>(null);
+
+  const [briefFields, setBriefFields] = useState<BriefField[]>([]);
+  const [deliverables, setDeliverables] = useState<DeliverableItem[]>([]);
+  const [newDeliverable, setNewDeliverable] = useState("");
+
+  const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
+  const [replyChannel, setReplyChannel] = useState<ReplyChannel>("whatsapp");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  async function handleAnalyze(customText?: string) {
-    const textToUse = (customText ?? requestText).trim();
-    if (textToUse.length < 5) {
-      setError("Paste a client project request first (at least 5 characters).");
+  async function analyzeText(textToAnalyze: string) {
+    const trimmed = textToAnalyze.trim();
+    if (!trimmed) {
+      setError("Paste a client message first (or pick one of the 4 sample messages above).");
       return;
     }
 
-    setError(null);
     setLoading(true);
+    setError(null);
     setActiveQuote(null);
+    setAuditFilter("all");
 
     try {
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requestText: textToUse }),
+        body: JSON.stringify({
+          text: trimmed,
+          rawText: trimmed,
+          rawRequest: trimmed,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error || "Analysis failed. Please try again.");
-        return;
+        throw new Error(data.error || "Could not analyze this request. Please try again.");
       }
-
-      const typed = data as AnalysisResult;
-      setResult(typed);
-      setBriefFields(typed.briefFields);
-      setDeliverables(typed.deliverables);
-      setSelectedQuestionIds(typed.questions.map((q) => q.id));
+      const parsed = data as AnalysisResult;
+      setResult(parsed);
+      setBriefFields(parsed.briefFields || []);
+      setDeliverables(parsed.deliverables || []);
+      setSelectedQuestionIds((parsed.questions || []).map((q) => q.id));
       setActiveTab("audit");
-    } catch {
-      setError("Network error while analyzing. Please check your connection and retry.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Something went wrong while reviewing the request."
+      );
     } finally {
       setLoading(false);
     }
   }
 
+  function handleSelectSample(sampleText: string) {
+    setRawText(sampleText);
+    void analyzeText(sampleText);
+  }
+
   function handleClear() {
-    setRequestText("");
+    setRawText("");
     setResult(null);
+    setError(null);
+    setActiveQuote(null);
     setBriefFields([]);
     setDeliverables([]);
     setSelectedQuestionIds([]);
-    setActiveQuote(null);
-    setError(null);
   }
 
-  function copyToClipboard(text: string, key: string) {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 2000);
+  function handleFieldChange(id: string, value: string) {
+    setBriefFields((prev) =>
+      prev.map((f) =>
+        f.id === id
+          ? {
+              ...f,
+              value,
+              status:
+                value.trim() && !/to be confirmed/i.test(value)
+                  ? "confirmed"
+                  : "tbc",
+            }
+          : f
+      )
+    );
+  }
+
+  function handleToggleDeliverable(id: string) {
+    setDeliverables((prev) =>
+      prev.map((d) => (d.id === id ? { ...d, checked: !d.checked } : d))
+    );
+  }
+
+  function handleDeliverableText(id: string, text: string) {
+    setDeliverables((prev) =>
+      prev.map((d) => (d.id === id ? { ...d, text } : d))
+    );
+  }
+
+  function handleAddDeliverable() {
+    const clean = newDeliverable.trim();
+    if (!clean) return;
+    setDeliverables((prev) => [
+      ...prev,
+      {
+        id: `custom-${Date.now()}`,
+        text: clean,
+        status: "tbc",
+        checked: false,
+      },
+    ]);
+    setNewDeliverable("");
+  }
+
+  function handleDeleteDeliverable(id: string) {
+    setDeliverables((prev) => prev.filter((d) => d.id !== id));
+  }
+
+  function handleToggleQuestion(id: string) {
+    setSelectedQuestionIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  async function handleCopy(text: string, key: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      setError("Could not copy automatically — you can select and copy the text directly.");
+    }
   }
 
   const formattedBriefMarkdown = useMemo(() => {
     const fieldLines = briefFields.map(
-      (f) => `- **${f.label}:** ${f.value}${f.status === "tbc" ? " *(To be confirmed)*" : ""}`
+      (f) =>
+        `- **${f.label}:** ${f.value}${
+          f.status === "tbc" ? " *(To be confirmed)*" : ""
+        }`
     );
     const delLines = deliverables.map(
-      (d) => `- [${d.checked ? "x" : " "}] ${d.text}${d.status === "tbc" ? " *(To be confirmed)*" : ""}`
+      (d) =>
+        `- [${d.checked ? "x" : " "}] ${d.text}${
+          d.status === "tbc" ? " *(To be confirmed)*" : ""
+        }`
     );
     return [
-      "# Project Brief (Draft — Confirmed Details Only)",
+      "# Project Brief (Confirmed Facts Only)",
       "",
-      "## Summary",
-      result?.summary || "",
+      result?.summary ? `> ${result.summary}` : "",
       "",
-      "## Key Details",
+      "## Scope Summary",
       ...fieldLines,
       "",
       "## Deliverables Checklist",
-      ...delLines,
+      ...(delLines.length > 0 ? delLines : ["- [ ] Deliverables to be confirmed"]),
       "",
-      "---",
-      "Generated with BriefReady (unresolved fields marked To be confirmed).",
-    ].join("\n");
-  }, [briefFields, deliverables, result]);
+      "_Generated with BriefReady — unresolved items stay marked To be confirmed._",
+    ]
+      .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
+      .join("\n");
+  }, [briefFields, deliverables, result?.summary]);
+
+  function handleDownloadBrief() {
+    const blob = new Blob([formattedBriefMarkdown], {
+      type: "text/markdown;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "BriefReady-Project-Brief.md";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   const formattedClientReply = useMemo(() => {
     if (!result) return "";
-    const chosen = result.questions.filter((q) => selectedQuestionIds.includes(q.id));
-    const must = chosen.filter((q) => q.priority === "must_clarify");
-    const nice = chosen.filter((q) => q.priority === "nice_to_know");
+    const chosen = result.questions.filter((q) =>
+      selectedQuestionIds.includes(q.id)
+    );
+    if (chosen.length === 0) {
+      return "Select at least one question above to build your ready-to-send client reply.";
+    }
+    const numbered = chosen.map((q, idx) => `${idx + 1}. ${q.question}`).join("\n");
 
-    if (replyTone === "whatsapp") {
-      const lines = [
+    if (replyChannel === "whatsapp") {
+      return [
         "Hi! Thanks for sharing the project details — excited to help with this.",
         "Before I send an accurate quote and timeline, could you quickly confirm these points?",
         "",
-      ];
-      let idx = 1;
-      for (const q of [...must, ...nice]) {
-        lines.push(`${idx}. ${q.question}`);
-        idx += 1;
-      }
-      lines.push("", "Once you confirm these, I'll send over a clear scope and quote right away!");
-      return lines.join("\n");
+        numbered,
+        "",
+        "Once you confirm these, I'll send over a clear scope and quote right away!",
+      ].join("\n");
     }
 
-    const emailLines = [
+    return [
       "Subject: Quick clarifications before I send your project quote",
       "",
-      "Hi there,",
+      "Hi,",
       "",
-      "Thank you for reaching out with your project request. To make sure my quote and timeline match exactly what you have in mind (with zero surprises later), could you clarify the following details?",
+      "Thank you for sharing your project details. To make sure my quote and timeline are accurate with no surprises later, could you please confirm the following points?",
       "",
-    ];
-    if (must.length > 0) {
-      emailLines.push("Essential before quoting:");
-      must.forEach((q, i) => emailLines.push(`${i + 1}. ${q.question}`));
-      emailLines.push("");
-    }
-    if (nice.length > 0) {
-      emailLines.push("Helpful to confirm:");
-      nice.forEach((q, i) => emailLines.push(`${i + 1}. ${q.question}`));
-      emailLines.push("");
-    }
-    emailLines.push(
-      "As soon as I have your answers, I'll share a finalized brief, deliverables checklist, and quote.",
+      numbered,
       "",
-      "Best regards,"
-    );
-    return emailLines.join("\n");
-  }, [result, selectedQuestionIds, replyTone]);
+      "As soon as I have your answers, I'll share a clear project brief, deliverables list, and fixed quote.",
+      "",
+      "Best regards,",
+    ].join("\n");
+  }, [result, selectedQuestionIds, replyChannel]);
 
-  const highlightedSegments = useMemo(
-    () => buildHighlightedSegments(requestText, result, activeQuote),
-    [requestText, result, activeQuote]
-  );
+  const highlightedSegments = useMemo(() => {
+    if (!result) return [];
+    return buildHighlightedSegments(
+      rawText,
+      result.items,
+      result.vagueFlags,
+      activeQuote
+    );
+  }, [rawText, result, activeQuote]);
+
+  const filteredItems = useMemo(() => {
+    if (!result) return [];
+    if (auditFilter === "all") return result.items;
+    return result.items.filter((item) => item.status === auditFilter);
+  }, [result, auditFilter]);
+
+  const readinessTone = useMemo(() => {
+    if (!result) return { bar: "bg-slate-300", badge: "bg-slate-100 text-slate-700", label: "" };
+    if (result.readinessLabel === "Ready to Quote") {
+      return {
+        bar: "bg-emerald-500",
+        badge: "bg-emerald-50 text-emerald-700 border border-emerald-200",
+        label: "Ready to Quote",
+      };
+    }
+    if (result.readinessLabel === "Needs Clarification") {
+      return {
+        bar: "bg-amber-500",
+        badge: "bg-amber-50 text-amber-800 border border-amber-200",
+        label: "Needs a Few Answers",
+      };
+    }
+    return {
+      bar: "bg-rose-500",
+      badge: "bg-rose-50 text-rose-700 border border-rose-200",
+      label: "High Risk — Ask Before Quoting",
+    };
+  }, [result]);
 
   return (
-    <div className="min-h-screen flex flex-col">
-      {/* Top Header */}
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="h-9 w-9 rounded-xl bg-[#0F4C5C] text-white flex items-center justify-center shadow-sm">
-              <ShieldCheck className="h-5 w-5" />
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      {/* Top Brand Header */}
+      <header className="bg-gradient-to-r from-teal-950 via-teal-900 to-emerald-950 text-white shadow-sm">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 ring-1 ring-white/20">
+              <ShieldCheck className="h-5 w-5 text-emerald-300" />
             </div>
             <div>
-              <h1 className="text-lg font-bold tracking-tight text-slate-900 leading-tight">
-                BriefReady
-              </h1>
-              <p className="text-xs text-slate-500">
-                Evidence-locked project brief review — zero invented assumptions
+              <h1 className="text-lg font-bold tracking-tight">BriefReady</h1>
+              <p className="text-xs text-teal-100/85">
+                Turn messy client messages into clear briefs — zero guessed facts
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-50 border border-teal-200 px-3 py-1 font-medium text-[#0F4C5C]">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Zero server storage
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 font-medium text-teal-50 ring-1 ring-white/15">
+              <Lock className="h-3.5 w-3.5 text-emerald-300" />
+              Private (zero server storage)
             </span>
             {result && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 font-medium text-emerald-800">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                {result.quoteStats.verifiedQuotes}/{result.quoteStats.totalQuotes} quotes verified verbatim
-                {result.quoteStats.blockedUnverified > 0
-                  ? ` · ${result.quoteStats.blockedUnverified} unverified blocked`
-                  : ""}
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400/15 px-3 py-1.5 font-medium text-emerald-200 ring-1 ring-emerald-300/30">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
+                {result.quoteStats.verifiedQuotes}/{result.quoteStats.totalQuotes} quotes matched word-for-word
               </span>
             )}
           </div>
         </div>
       </header>
 
-      {/* Main Split-Screen Workspace */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 py-6">
-        {/* Sample Test Cases Bar (Improvement #3) */}
-        <section className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Try a real-world messy request (1-click stress tests)
+      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        {/* Simple 3-Step Guide */}
+        <section className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="flex items-start gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-teal-50 text-xs font-bold text-teal-800 ring-1 ring-teal-200">
+              1
             </span>
-            <span className="text-xs text-slate-400">
-              Never paste passwords, logins, or private API keys
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Paste client message</p>
+              <p className="text-xs text-slate-500">
+                Drop any messy WhatsApp chat, email, or DM — or test a sample below.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-start gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-50 text-xs font-bold text-amber-800 ring-1 ring-amber-200">
+              2
             </span>
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Spot clear vs. risky gaps</p>
+              <p className="text-xs text-slate-500">
+                Separates confirmed facts from vague words and missing decisions.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-start gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-xs font-bold text-emerald-800 ring-1 ring-emerald-200">
+              3
+            </span>
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Copy brief & client reply</p>
+              <p className="text-xs text-slate-500">
+                Edit your brief, download it, and send polite clarifying questions.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Sample Stress-Test Strip */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+              Try a real-world sample message (1-click test)
+            </p>
+            <p className="text-xs text-slate-400">
+              Tip: Never paste passwords, logins, or private API keys
+            </p>
           </div>
           <div className="flex flex-wrap gap-2">
             {SAMPLE_REQUESTS.map((sample) => (
               <button
                 key={sample.id}
                 type="button"
-                onClick={() => {
-                  setRequestText(sample.text);
-                  handleAnalyze(sample.text);
-                }}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-300 px-3 py-1.5 text-xs font-medium text-slate-700 transition cursor-pointer"
+                disabled={loading}
+                onClick={() => handleSelectSample(sample.text)}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-800 transition hover:border-teal-400 hover:bg-teal-50/60 disabled:opacity-50"
               >
                 <span>{sample.label}</span>
-                <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 border border-slate-200">
+                <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200">
                   {sample.tag}
                 </span>
               </button>
@@ -304,363 +482,450 @@ export default function BriefReadyPage() {
           </div>
         </section>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* LEFT COLUMN: Original Request & Live Highlighted Proof */}
-          <section className="lg:col-span-5 space-y-4 lg:sticky lg:top-20">
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-              <div className="flex items-center justify-between mb-3">
-                <label
-                  htmlFor="client-request"
-                  className="text-sm font-semibold text-slate-900 flex items-center gap-2"
-                >
-                  <FileText className="h-4 w-4 text-[#0F4C5C]" />
-                  Original Client Request
-                </label>
-                {requestText && (
+        {/* Split-Screen Workspace */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Left Column: Input + Highlighted Source */}
+          <div className="space-y-5 lg:col-span-5">
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+              <div className="mb-3 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <FileText className="h-4 w-4 text-teal-700" />
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Client Message
+                  </h2>
+                </div>
+                {rawText && (
                   <button
                     type="button"
                     onClick={handleClear}
-                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-rose-600 transition cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <RotateCcw className="h-3.5 w-3.5" />
                     Clear
                   </button>
                 )}
               </div>
 
               <textarea
-                id="client-request"
+                value={rawText}
+                onChange={(e) => setRawText(e.target.value)}
                 rows={7}
-                value={requestText}
-                onChange={(e) => setRequestText(e.target.value)}
-                placeholder="Paste one raw client message from WhatsApp, email, or chat here (e.g., 'Build a modern website quickly for my cafe')..."
-                className="w-full rounded-xl border border-slate-300 bg-slate-50/70 p-3.5 text-sm text-slate-800 placeholder:text-slate-400 focus:border-[#0F4C5C] focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                maxLength={8000}
+                placeholder="Paste one client request from WhatsApp, email, or chat here (e.g., 'Need a modern website quickly for my cafe')..."
+                className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
               />
 
               {error && (
-                <p className="mt-2 text-xs font-medium text-rose-600 flex items-center gap-1.5">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
                   {error}
-                </p>
+                </div>
               )}
 
-              <div className="mt-3 flex items-center justify-between gap-3">
+              <div className="mt-3.5 flex items-center justify-between">
                 <span className="text-xs text-slate-400">
-                  {requestText.length} / 8,000 chars
+                  {rawText.length.toLocaleString()} / 8,000 chars
                 </span>
                 <button
                   type="button"
                   disabled={loading}
-                  onClick={() => handleAnalyze()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#0F4C5C] hover:bg-[#0B3946] disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition cursor-pointer"
+                  onClick={() => void analyzeText(rawText)}
+                  className="inline-flex items-center gap-2 rounded-xl bg-teal-800 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-900 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {loading ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Reviewing…
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-4 w-4" />
-                      Review Brief
-                    </>
-                  )}
+                  <Sparkles className="h-4 w-4" />
+                  {loading ? "Reviewing..." : "Review Request"}
                 </button>
               </div>
-            </div>
+            </section>
 
-            {/* Side-by-Side Highlighted Proof Box */}
+            {/* Highlighted Client Message Card */}
             {result && (
-              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-slate-900">
-                    Evidence-Locked Source View
+                    Highlighted Client Message
                   </h2>
                   <div className="flex items-center gap-2 text-[11px] font-medium">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5">
-                      Confirmed
+                    <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-emerald-800">
+                      Confirmed fact
                     </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5">
-                      Unclear / Vague
+                    <span className="rounded-md bg-amber-100 px-2 py-0.5 text-amber-900">
+                      Unclear / vague
                     </span>
                   </div>
                 </div>
-                <p className="text-xs text-slate-500 mb-3">
-                  Click any quote on the right to spotlight its exact wording below.
+                <p className="mb-3 text-xs text-slate-500">
+                  Click any quote on the right to spotlight its exact words below.
                 </p>
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
-                  {highlightedSegments.map((seg, i) => {
-                    if (seg.type === "confirmed") {
-                      return (
-                        <mark
-                          key={i}
-                          className={`rounded px-1 py-0.5 transition ${
-                            seg.active
-                              ? "bg-emerald-300 text-emerald-950 ring-2 ring-emerald-600 font-medium"
-                              : "bg-emerald-100 text-emerald-950"
-                          }`}
-                        >
-                          {seg.text}
-                        </mark>
-                      );
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm leading-7 text-slate-800">
+                  {highlightedSegments.map((seg, idx) => {
+                    if (seg.kind === "plain") {
+                      return <span key={`seg-${idx}`}>{seg.text}</span>;
                     }
-                    if (seg.type === "unclear") {
-                      return (
-                        <mark
-                          key={i}
-                          className={`rounded px-1 py-0.5 transition ${
-                            seg.active
-                              ? "bg-amber-300 text-amber-950 ring-2 ring-amber-600 font-medium"
-                              : "bg-amber-100 text-amber-950"
-                          }`}
-                        >
-                          {seg.text}
-                        </mark>
-                      );
-                    }
-                    return <span key={i}>{seg.text}</span>;
-                  })}
-                </div>
-                <p className="mt-3 text-[11px] text-slate-400">
-                  Engine: <strong className="text-slate-600">{result.engine}</strong> — {result.engineNote}
-                </p>
-              </div>
-            )}
-          </section>
-
-          {/* RIGHT COLUMN: Readiness Meter + Tabs (Audit / Editable Brief / Priority Questions) */}
-          <section className="lg:col-span-7 space-y-4">
-            {!result ? (
-              <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
-                <div className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-teal-50 text-[#0F4C5C] flex items-center justify-center">
-                  <ClipboardCheck className="h-6 w-6" />
-                </div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  Paste a client message to start your brief review
-                </h2>
-                <p className="mt-1.5 text-sm text-slate-500 max-w-md mx-auto">
-                  BriefReady separates <strong>Confirmed</strong> facts from{" "}
-                  <strong>Unclear</strong> wording and <strong>Missing</strong> decisions—quoting
-                  the original text so nothing is silently invented.
-                </p>
-              </div>
-            ) : (
-              <>
-                {/* Scope Readiness Meter */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-                    <div>
-                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                        Scope Readiness Meter
-                      </span>
-                      <div className="flex items-center gap-2.5 mt-1">
-                        <span className="text-2xl font-bold text-slate-900">
-                          {result.readinessScore}%
-                        </span>
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold border ${
-                            result.readinessLabel === "Ready to Quote"
-                              ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-                              : result.readinessLabel === "Needs Clarification"
-                              ? "bg-amber-50 text-amber-800 border-amber-200"
-                              : "bg-rose-50 text-rose-800 border-rose-200"
-                          }`}
-                        >
-                          {result.readinessLabel}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 text-xs font-semibold">
-                      <span className="rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1">
-                        {result.confirmedCount} Confirmed
-                      </span>
-                      <span className="rounded-lg bg-amber-50 text-amber-800 border border-amber-200 px-2.5 py-1">
-                        {result.unclearCount} Unclear
-                      </span>
-                      <span className="rounded-lg bg-rose-50 text-rose-800 border border-rose-200 px-2.5 py-1">
-                        {result.missingCount} Missing
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-500 ${
-                        result.readinessScore >= 70
-                          ? "bg-emerald-600"
-                          : result.readinessScore >= 40
-                          ? "bg-amber-500"
-                          : "bg-rose-500"
-                      }`}
-                      style={{ width: `${result.readinessScore}%` }}
-                    />
-                  </div>
-                  <p className="mt-3 text-sm text-slate-600">{result.summary}</p>
-                </div>
-
-                {/* Tab Navigation */}
-                <div className="flex rounded-xl bg-slate-200/70 p-1 text-sm font-medium">
-                  {(
-                    [
-                      { id: "audit", label: "1. Audit & Vague Words", icon: Flag },
-                      { id: "brief", label: "2. Editable Brief & Checklist", icon: Edit3 },
-                      { id: "questions", label: "3. Client Questions", icon: MessageSquare },
-                    ] as const
-                  ).map((tab) => {
-                    const Icon = tab.icon;
-                    const active = activeTab === tab.id;
+                    const baseStyle =
+                      seg.kind === "confirmed"
+                        ? "bg-emerald-100/90 text-emerald-950"
+                        : "bg-amber-100/90 text-amber-950";
+                    const ringStyle = seg.isActive
+                      ? "ring-2 ring-teal-600 font-semibold shadow-xs"
+                      : "";
                     return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setActiveTab(tab.id)}
-                        className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-3 text-xs sm:text-sm transition cursor-pointer ${
-                          active
-                            ? "bg-white text-[#0F4C5C] font-semibold shadow-xs"
-                            : "text-slate-600 hover:text-slate-900"
-                        }`}
+                      <mark
+                        key={`seg-${idx}`}
+                        className={`rounded px-1 py-0.5 transition ${baseStyle} ${ringStyle}`}
                       >
-                        <Icon className="h-4 w-4 shrink-0" />
-                        <span className="truncate">{tab.label}</span>
-                      </button>
+                        {seg.text}
+                      </mark>
                     );
                   })}
                 </div>
 
-                {/* TAB 1: AUDIT & VAGUE-WORD RADAR */}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] text-slate-500">
+                  <span>
+                    Engine:{" "}
+                    <strong className="font-semibold text-slate-700">
+                      {result.engine}
+                    </strong>
+                  </span>
+                  <span className="truncate">{result.engineNote}</span>
+                </div>
+              </section>
+            )}
+          </div>
+
+          {/* Right Column: Results Workspace */}
+          <div className="space-y-5 lg:col-span-7">
+            {loading ? (
+              <section className="flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-10 text-center shadow-xs">
+                <div className="mb-4 h-10 w-10 animate-spin rounded-full border-4 border-teal-100 border-t-teal-700" />
+                <h3 className="text-base font-semibold text-slate-900">
+                  Checking your client request...
+                </h3>
+                <p className="mt-1 max-w-md text-xs text-slate-500">
+                  Separating confirmed facts from vague words and double-checking every quote word-for-word against the original message.
+                </p>
+              </section>
+            ) : !result ? (
+              <section className="flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
+                <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-700">
+                  <FileText className="h-6 w-6" />
+                </div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Paste a client message to see what&apos;s clear vs. missing
+                </h3>
+                <p className="mt-1.5 max-w-md text-sm text-slate-500">
+                  BriefReady highlights exact quotes from the client, flags vague words like{" "}
+                  <span className="font-medium text-amber-800">&ldquo;modern&rdquo;</span> or{" "}
+                  <span className="font-medium text-amber-800">&ldquo;ASAP&rdquo;</span>, and writes polite questions you can send back right away.
+                </p>
+              </section>
+            ) : (
+              <>
+                {/* Clarity Summary Card */}
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        How Clear Is This Request?
+                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-2.5">
+                        <span className="text-3xl font-bold tracking-tight text-slate-900">
+                          {result.readinessScore}%
+                        </span>
+                        <span
+                          className={`rounded-full px-3 py-1 text-xs font-semibold ${readinessTone.badge}`}
+                        >
+                          {readinessTone.label}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab("audit");
+                          setAuditFilter("confirmed");
+                        }}
+                        className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 transition hover:bg-emerald-100/70"
+                      >
+                        <div className="text-base font-bold text-emerald-800">
+                          {result.confirmedCount}
+                        </div>
+                        <div className="text-[11px] font-medium text-emerald-700">
+                          Confirmed
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab("audit");
+                          setAuditFilter("unclear");
+                        }}
+                        className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 transition hover:bg-amber-100/70"
+                      >
+                        <div className="text-base font-bold text-amber-800">
+                          {result.unclearCount}
+                        </div>
+                        <div className="text-[11px] font-medium text-amber-700">
+                          Unclear
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab("audit");
+                          setAuditFilter("missing");
+                        }}
+                        className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 transition hover:bg-rose-100/70"
+                      >
+                        <div className="text-base font-bold text-rose-800">
+                          {result.missingCount}
+                        </div>
+                        <div className="text-[11px] font-medium text-rose-700">
+                          Missing
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${readinessTone.bar}`}
+                      style={{ width: `${Math.max(4, result.readinessScore)}%` }}
+                    />
+                  </div>
+
+                  <p className="mt-3 text-sm leading-relaxed text-slate-600">
+                    {result.summary}
+                  </p>
+                </section>
+
+                {/* Navigation Tabs */}
+                <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-slate-200 bg-slate-100/80 p-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("audit")}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition sm:text-sm ${
+                      activeTab === "audit"
+                        ? "bg-white text-teal-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>1. Clear vs. Missing</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("brief")}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition sm:text-sm ${
+                      activeTab === "brief"
+                        ? "bg-white text-teal-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <FileText className="h-4 w-4 shrink-0" />
+                    <span>2. Draft Brief</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("reply")}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition sm:text-sm ${
+                      activeTab === "reply"
+                        ? "bg-white text-teal-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <MessageSquare className="h-4 w-4 shrink-0" />
+                    <span>3. Reply to Client</span>
+                  </button>
+                </div>
+
+                {/* TAB 1: Clear vs. Missing + Vague Words */}
                 {activeTab === "audit" && (
-                  <div className="space-y-4">
-                    {/* Vague-Word Radar */}
+                  <div className="space-y-5">
                     {result.vagueFlags.length > 0 && (
-                      <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-5">
-                        <h3 className="text-sm font-semibold text-amber-950 flex items-center gap-2 mb-3">
-                          <Flag className="h-4 w-4 text-amber-700" />
-                          Vague-Word Radar ({result.vagueFlags.length} flagged)
-                        </h3>
-                        <div className="space-y-2.5">
-                          {result.vagueFlags.map((vf) => (
-                            <div
-                              key={vf.id}
-                              onClick={() => setActiveQuote(vf.term)}
-                              className="rounded-xl bg-white border border-amber-200/80 p-3.5 hover:border-amber-400 transition cursor-pointer"
+                      <section className="rounded-2xl border border-amber-200 bg-amber-50/50 p-5 shadow-xs">
+                        <div className="mb-3 flex items-center justify-between">
+                          <h3 className="flex items-center gap-2 text-sm font-semibold text-amber-950">
+                            <AlertTriangle className="h-4 w-4 text-amber-600" />
+                            Vague Words to Clarify ({result.vagueFlags.length})
+                          </h3>
+                          <span className="text-xs text-amber-800/80">
+                            Click any word to spotlight it on the left
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          {result.vagueFlags.map((flag, idx) => (
+                            <button
+                              key={`${flag.id}-${idx}`}
+                              type="button"
+                              onClick={() => setActiveQuote(flag.quote || flag.term)}
+                              className="rounded-xl border border-amber-200/80 bg-white p-3.5 text-left transition hover:border-amber-400 hover:shadow-xs"
                             >
-                              <div className="flex flex-wrap items-center gap-2 mb-1">
-                                <span className="rounded-md bg-amber-100 text-amber-900 px-2 py-0.5 text-xs font-bold">
-                                  &ldquo;{vf.term}&rdquo;
+                              <div className="mb-1 flex items-center gap-2">
+                                <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-950">
+                                  &ldquo;{flag.term}&rdquo;
                                 </span>
-                                <span className="text-xs text-slate-600">{vf.reason}</span>
                               </div>
-                              <p className="text-xs text-[#0F4C5C] font-medium">
-                                Fix: {vf.suggestion}
+                              <p className="text-xs leading-relaxed text-slate-600">
+                                {flag.reason}
                               </p>
-                            </div>
+                              <p className="mt-1.5 text-xs font-medium text-teal-800">
+                                Tip: {flag.suggestion}
+                              </p>
+                            </button>
                           ))}
                         </div>
-                      </div>
+                      </section>
                     )}
 
-                    {/* Confirmed / Unclear / Missing Breakdown */}
-                    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        Scope Audit Breakdown
-                      </h3>
-                      {result.items.map((item) => {
-                        const badgeStyle =
-                          item.status === "confirmed"
-                            ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-                            : item.status === "unclear"
-                            ? "bg-amber-50 text-amber-800 border-amber-200"
-                            : "bg-rose-50 text-rose-800 border-rose-200";
-                        const statusLabel =
-                          item.status === "confirmed"
-                            ? "Confirmed"
-                            : item.status === "unclear"
-                            ? "Unclear"
-                            : "Missing";
-
-                        return (
-                          <div
-                            key={item.id}
-                            onClick={() => item.quote && setActiveQuote(item.quote)}
-                            className={`rounded-xl border border-slate-200 p-3.5 transition ${
-                              item.quote
-                                ? "hover:border-[#0F4C5C] cursor-pointer"
-                                : "bg-slate-50/60"
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                              <span className="text-sm font-semibold text-slate-900">
-                                {item.label}
-                              </span>
-                              <span
-                                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${badgeStyle}`}
+                    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900">
+                          What&apos;s Confirmed vs. Missing
+                        </h3>
+                        <div className="flex flex-wrap gap-1.5 text-xs">
+                          {(["all", "confirmed", "unclear", "missing"] as AuditFilter[]).map(
+                            (filterKey) => (
+                              <button
+                                key={filterKey}
+                                type="button"
+                                onClick={() => setAuditFilter(filterKey)}
+                                className={`rounded-full px-3 py-1 font-medium capitalize transition ${
+                                  auditFilter === filterKey
+                                    ? "bg-teal-800 text-white"
+                                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                }`}
                               >
-                                {statusLabel}
-                              </span>
-                            </div>
-                            <p className="text-sm text-slate-700">{item.value}</p>
-                            {item.quote && (
-                              <p className="mt-2 text-xs text-slate-500 bg-slate-50 border-l-2 border-[#0F4C5C] pl-2.5 py-1 italic">
-                                Quote: &ldquo;{item.quote}&rdquo;
-                              </p>
-                            )}
-                            {item.reason && (
-                              <p className="mt-1.5 text-xs text-slate-500">{item.reason}</p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                                {filterKey}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-3">
+                        {filteredItems.length === 0 ? (
+                          <p className="rounded-xl bg-slate-50 p-4 text-center text-xs text-slate-500">
+                            No items in this category.
+                          </p>
+                        ) : (
+                          filteredItems.map((item, idx) => {
+                            const badgeStyle =
+                              item.status === "confirmed"
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                : item.status === "unclear"
+                                  ? "bg-amber-50 text-amber-800 border-amber-200"
+                                  : "bg-rose-50 text-rose-700 border-rose-200";
+                            const badgeLabel =
+                              item.status === "confirmed"
+                                ? "Confirmed"
+                                : item.status === "unclear"
+                                  ? "Unclear"
+                                  : "Missing";
+
+                            return (
+                              <div
+                                key={`${item.id}-${idx}`}
+                                className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 transition hover:border-slate-300"
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <div>
+                                    <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                                      {item.label}
+                                    </p>
+                                    <p className="mt-0.5 text-sm font-semibold text-slate-900">
+                                      {item.value}
+                                    </p>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badgeStyle}`}
+                                  >
+                                    {badgeLabel}
+                                  </span>
+                                </div>
+
+                                {item.quote && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveQuote(item.quote || null)}
+                                    className="mt-2.5 block w-full rounded-lg border-l-2 border-teal-600 bg-white px-3 py-2 text-left text-xs italic text-slate-600 transition hover:bg-teal-50/50"
+                                  >
+                                    Exact client quote: &ldquo;{item.quote}&rdquo;
+                                  </button>
+                                )}
+
+                                {item.reason && (
+                                  <p className="mt-2 text-xs text-slate-500">
+                                    {item.reason}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </section>
                   </div>
                 )}
 
-                {/* TAB 2: EDITABLE BRIEF & DELIVERABLES CHECKLIST */}
+                {/* TAB 2: Editable Draft Brief & Checklist */}
                 {activeTab === "brief" && (
-                  <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                  <section className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h3 className="text-sm font-semibold text-slate-900">
                           Editable Draft Brief (Confirmed Facts Only)
                         </h3>
                         <p className="text-xs text-slate-500">
-                          Click any field to edit. Unresolved items stay marked To be confirmed.
+                          Click any box to edit. Missing details stay marked &ldquo;To be confirmed&rdquo;.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => copyToClipboard(formattedBriefMarkdown, "brief")}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#0F4C5C] hover:bg-[#0B3946] px-3.5 py-2 text-xs font-semibold text-white transition cursor-pointer"
-                      >
-                        {copiedKey === "brief" ? (
-                          <>
-                            <Check className="h-3.5 w-3.5" />
-                            Copied Brief!
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3.5 w-3.5" />
-                            Copy Brief + Checklist
-                          </>
-                        )}
-                      </button>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={handleDownloadBrief}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download .md
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(formattedBriefMarkdown, "brief")}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-teal-800 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-teal-900"
+                        >
+                          {copiedKey === "brief" ? (
+                            <>
+                              <Check className="h-3.5 w-3.5" />
+                              Copied!
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Copy Brief
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       {briefFields.map((field, idx) => (
                         <div
-                          key={field.id}
-                          className="rounded-xl border border-slate-200 p-3 bg-slate-50/50"
+                          key={`${field.id}-${idx}`}
+                          className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5"
                         >
-                          <div className="flex items-center justify-between gap-2 mb-1">
-                            <span className="text-xs font-semibold text-slate-600">
+                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                            <label className="text-xs font-semibold text-slate-700">
                               {field.label}
-                            </span>
+                            </label>
                             <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold border ${
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                                 field.status === "confirmed"
-                                  ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-                                  : "bg-slate-100 text-slate-600 border-slate-300"
+                                  ? "bg-emerald-50 text-emerald-700"
+                                  : "bg-slate-200/80 text-slate-600"
                               }`}
                             >
                               {field.status === "confirmed" ? "Confirmed" : "To be confirmed"}
@@ -669,215 +934,204 @@ export default function BriefReadyPage() {
                           <input
                             type="text"
                             value={field.value}
-                            onChange={(e) => {
-                              const next = [...briefFields];
-                              next[idx] = {
-                                ...field,
-                                value: e.target.value,
-                                status:
-                                  e.target.value.trim().toLowerCase() === "to be confirmed" ||
-                                  e.target.value.trim() === ""
-                                    ? "tbc"
-                                    : "confirmed",
-                              };
-                              setBriefFields(next);
-                            }}
-                            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-[#0F4C5C] focus:outline-none"
+                            onChange={(e) => handleFieldChange(field.id, e.target.value)}
+                            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
                           />
                         </div>
                       ))}
                     </div>
 
                     {/* Deliverables Checklist */}
-                    <div className="pt-2 border-t border-slate-200">
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="text-sm font-semibold text-slate-900">
-                          Deliverables Checklist
-                        </h4>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDeliverables([
-                              ...deliverables,
-                              {
-                                id: `del-custom-${Date.now()}`,
-                                text: "New deliverable — To be confirmed",
-                                status: "tbc",
-                                checked: false,
-                              },
-                            ])
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 cursor-pointer"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          Add item
-                        </button>
-                      </div>
-
+                    <div className="border-t border-slate-100 pt-4">
+                      <h4 className="mb-3 text-sm font-semibold text-slate-900">
+                        Deliverables Checklist
+                      </h4>
                       <div className="space-y-2">
-                        {deliverables.map((del, idx) => (
+                        {deliverables.map((item, idx) => (
                           <div
-                            key={del.id}
-                            className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white p-2.5"
+                            key={`${item.id}-${idx}`}
+                            className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/40 px-3 py-2.5"
                           >
                             <input
                               type="checkbox"
-                              checked={del.checked}
-                              onChange={(e) => {
-                                const next = [...deliverables];
-                                next[idx] = { ...del, checked: e.target.checked };
-                                setDeliverables(next);
-                              }}
-                              className="h-4 w-4 rounded accent-[#0F4C5C]"
+                              checked={item.checked}
+                              onChange={() => handleToggleDeliverable(item.id)}
+                              className="h-4 w-4 rounded border-slate-300 accent-teal-700"
                             />
                             <input
                               type="text"
-                              value={del.text}
-                              onChange={(e) => {
-                                const next = [...deliverables];
-                                next[idx] = { ...del, text: e.target.value };
-                                setDeliverables(next);
-                              }}
-                              className="flex-1 text-sm text-slate-800 focus:outline-none"
+                              value={item.text}
+                              onChange={(e) => handleDeliverableText(item.id, e.target.value)}
+                              className={`flex-1 bg-transparent text-sm focus:outline-none ${
+                                item.checked ? "text-slate-400 line-through" : "text-slate-800"
+                              }`}
                             />
                             <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold border shrink-0 ${
-                                del.status === "confirmed"
-                                  ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-                                  : "bg-slate-100 text-slate-600 border-slate-300"
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                item.status === "confirmed"
+                                  ? "bg-emerald-50 text-emerald-700"
+                                  : "bg-slate-200/80 text-slate-600"
                               }`}
                             >
-                              {del.status === "confirmed" ? "Confirmed" : "TBC"}
+                              {item.status === "confirmed" ? "Confirmed" : "TBC"}
                             </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDeliverable(item.id)}
+                              aria-label="Remove item"
+                              className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         ))}
                       </div>
-                    </div>
-                  </div>
-                )}
 
-                {/* TAB 3: PRIORITY-RANKED CLIENT QUESTIONS (Improvement #2) */}
-                {activeTab === "questions" && (
-                  <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-                          <HelpCircle className="h-4 w-4 text-[#0F4C5C]" />
-                          Prioritized Client Questions ({selectedQuestionIds.length} selected)
-                        </h3>
-                        <p className="text-xs text-slate-500">
-                          Ranked by urgency — never re-asks details already confirmed.
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 rounded-lg bg-slate-100 p-1 text-xs font-medium">
+                      <div className="mt-3 flex gap-2">
+                        <input
+                          type="text"
+                          value={newDeliverable}
+                          onChange={(e) => setNewDeliverable(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddDeliverable();
+                            }
+                          }}
+                          placeholder="Add another deliverable..."
+                          className="flex-1 rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2 text-sm focus:border-teal-500 focus:bg-white focus:outline-none"
+                        />
                         <button
                           type="button"
-                          onClick={() => setReplyTone("whatsapp")}
-                          className={`rounded-md px-2.5 py-1 cursor-pointer ${
-                            replyTone === "whatsapp"
-                              ? "bg-white text-[#0F4C5C] shadow-xs font-semibold"
+                          onClick={handleAddDeliverable}
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                {/* TAB 3: Ready-to-Send Client Reply */}
+                {activeTab === "reply" && (
+                  <section className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                          <HelpCircle className="h-4 w-4 text-teal-700" />
+                          Pick Questions to Ask ({selectedQuestionIds.length} selected)
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Sorted by urgency — never re-asks things the client already told you.
+                        </p>
+                      </div>
+                      <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setReplyChannel("whatsapp")}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition ${
+                            replyChannel === "whatsapp"
+                              ? "bg-white text-teal-900 shadow-xs"
                               : "text-slate-600"
                           }`}
                         >
+                          <MessageSquare className="h-3.5 w-3.5" />
                           WhatsApp
                         </button>
                         <button
                           type="button"
-                          onClick={() => setReplyTone("email")}
-                          className={`rounded-md px-2.5 py-1 cursor-pointer ${
-                            replyTone === "email"
-                              ? "bg-white text-[#0F4C5C] shadow-xs font-semibold"
+                          onClick={() => setReplyChannel("email")}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition ${
+                            replyChannel === "email"
+                              ? "bg-white text-teal-900 shadow-xs"
                               : "text-slate-600"
                           }`}
                         >
+                          <Mail className="h-3.5 w-3.5" />
                           Email
                         </button>
                       </div>
                     </div>
 
                     <div className="space-y-2.5">
-                      {result.questions.map((q) => {
-                        const checked = selectedQuestionIds.includes(q.id);
+                      {result.questions.map((q, idx) => {
+                        const isSelected = selectedQuestionIds.includes(q.id);
                         return (
                           <label
-                            key={q.id}
-                            className={`flex items-start gap-3 rounded-xl border p-3.5 transition cursor-pointer ${
-                              checked
-                                ? "border-teal-200 bg-teal-50/30"
-                                : "border-slate-200 bg-slate-50/50 opacity-70"
+                            key={`${q.id}-${idx}`}
+                            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition ${
+                              isSelected
+                                ? "border-teal-300 bg-teal-50/40"
+                                : "border-slate-200 bg-white opacity-70"
                             }`}
                           >
                             <input
                               type="checkbox"
-                              checked={checked}
-                              onChange={() =>
-                                setSelectedQuestionIds((prev) =>
-                                  prev.includes(q.id)
-                                    ? prev.filter((id) => id !== q.id)
-                                    : [...prev, q.id]
-                                )
-                              }
-                              className="mt-1 h-4 w-4 accent-[#0F4C5C]"
+                              checked={isSelected}
+                              onChange={() => handleToggleQuestion(q.id)}
+                              className="mt-1 h-4 w-4 rounded border-slate-300 accent-teal-700"
                             />
                             <div className="flex-1">
-                              <div className="flex flex-wrap items-center gap-2 mb-1">
+                              <div className="mb-1 flex flex-wrap items-center gap-2">
                                 <span
-                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold border ${
+                                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                                     q.priority === "must_clarify"
-                                      ? "bg-rose-50 text-rose-800 border-rose-200"
-                                      : "bg-slate-100 text-slate-700 border-slate-200"
+                                      ? "bg-rose-50 text-rose-700"
+                                      : "bg-slate-100 text-slate-600"
                                   }`}
                                 >
                                   {q.priority === "must_clarify"
-                                    ? "Must clarify before quoting"
-                                    : "Nice to know"}
+                                    ? "Ask before quoting"
+                                    : "Good to know"}
                                 </span>
                                 <span className="text-[11px] font-medium text-slate-500">
                                   {q.category}
                                 </span>
                               </div>
-                              <p className="text-sm font-medium text-slate-900">{q.question}</p>
-                              <p className="text-xs text-slate-500 mt-0.5">{q.why}</p>
+                              <p className="text-sm font-medium text-slate-900">
+                                {q.question}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-500">{q.why}</p>
                             </div>
                           </label>
                         );
                       })}
                     </div>
 
-                    {/* Ready-to-Send Preview */}
-                    <div className="pt-3 border-t border-slate-200">
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                          Ready-to-Send {replyTone === "whatsapp" ? "WhatsApp" : "Email"} Message
+                    <div className="border-t border-slate-100 pt-4">
+                      <div className="mb-2.5 flex items-center justify-between">
+                        <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                          Ready-to-send {replyChannel === "whatsapp" ? "WhatsApp" : "Email"} message
                         </span>
                         <button
                           type="button"
-                          onClick={() => copyToClipboard(formattedClientReply, "reply")}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#0F4C5C] hover:bg-[#0B3946] px-3.5 py-2 text-xs font-semibold text-white transition cursor-pointer"
+                          onClick={() => void handleCopy(formattedClientReply, "reply")}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-teal-800 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-teal-900"
                         >
                           {copiedKey === "reply" ? (
                             <>
                               <Check className="h-3.5 w-3.5" />
-                              Copied Message!
+                              Copied!
                             </>
                           ) : (
                             <>
                               <Copy className="h-3.5 w-3.5" />
-                              Copy Client Reply
+                              Copy Message
                             </>
                           )}
                         </button>
                       </div>
-                      <pre className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-xs sm:text-sm text-slate-800 whitespace-pre-wrap font-sans leading-relaxed">
+                      <pre className="whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-4 font-sans text-sm leading-relaxed text-slate-800">
                         {formattedClientReply}
                       </pre>
                     </div>
-                  </div>
+                  </section>
                 )}
               </>
             )}
-          </section>
+          </div>
         </div>
       </main>
     </div>
